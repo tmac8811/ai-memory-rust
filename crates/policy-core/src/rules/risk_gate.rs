@@ -1982,6 +1982,7 @@ mod tests {
             LocalPolicyStage::Reviewable
                 | LocalPolicyStage::ApprovalRequired
                 | LocalPolicyStage::HardTerminalBlock
+             | LocalPolicyStage::PathSafetyBlock
         ));
 
         // Clean up env
