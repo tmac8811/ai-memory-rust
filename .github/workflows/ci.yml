@@ -1,0 +1,19 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust workspace tests
+        run: ./scripts/test-isolated.sh --workspace
+      - name: Python bridge tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deploy/hermes-bridge -p 'test_*.py' -q
+      - name: Python unified tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deploy/hermes-unified -p 'test_*.py' -q
