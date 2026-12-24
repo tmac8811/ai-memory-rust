@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/policy-core",
+    "crates/hermes-guard",
+    "crates/memory-server",
+    "crates/agent-hook-cli"
+]

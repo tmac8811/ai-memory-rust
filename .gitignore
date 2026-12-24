@@ -1,0 +1,15 @@
+.DS_Store
+target/
+.env
+config/runtime/.env
+data/
+docs/
+__pycache__/
+*.pyc
+
+# Local-only / private files
+.claude/
+.remember/
+.agents/
+scripts/deliver.sh
+scripts/test_delivery.py

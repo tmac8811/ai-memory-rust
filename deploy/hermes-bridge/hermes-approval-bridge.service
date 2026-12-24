@@ -1,0 +1,24 @@
+[Unit]
+Description=Hermes dedicated Telegram one-shot approval bridge
+After=network-online.target agent-hook-policy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hermes-guard
+Group=hermes-guard
+Environment=HERMES_APPROVAL_BRIDGE_CONFIG=/etc/hermes-approval-bridge/config.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/hermes-approval-bridge/current/bridge.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/hermes-approval-bridge/state
+PrivateTmp=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+[Unit]
+Description=Unified agent-cli policy backend for Hermes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hermes-guard
+Group=hermes-guard
+SupplementaryGroups=hermes
+WorkingDirectory=/opt/agent-hook-policy
+EnvironmentFile=/etc/agent-hook-policy/hermes.env
+ExecStart=/opt/agent-hook-policy/current/agent-hook-cli serve --policy-only --host 127.0.0.1 --port 37242
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/log/agent-hook-policy
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,62 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: ai-memory-qdrant-rust
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - ./data/qdrant:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -ec 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  memory-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BUILD_ID: "${BUILD_ID:-container}"
+    container_name: ai-memory-server
+    restart: unless-stopped
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    environment:
+      AGENT_HOOKD_HOST: 0.0.0.0
+      AGENT_HOOKD_PORT: 37241
+      AGENT_HOOKD_POLICY_PROFILE: "${AGENT_HOOKD_POLICY_PROFILE:-local_minimal}"
+      AGENT_HOOKD_COMMAND_RISK_MODE: "${AGENT_HOOKD_COMMAND_RISK_MODE:-conservative}"
+      AGENT_HOOKD_RISK_AUDIT_ENABLED: "${AGENT_HOOKD_RISK_AUDIT_ENABLED:-false}"
+      AGENT_HOOKD_RISK_AUDIT_DIR: /data/risk-audit
+      QDRANT_URL: "${QDRANT_URL:-http://qdrant:6333}"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
+      EMBED_MODEL: "${EMBED_MODEL:-bge-m3}"
+      COLLECTION: "${COLLECTION:-ai_memory}"
+      VECTOR_SIZE: "${VECTOR_SIZE:-1024}"
+      MEMORY_API_TOKEN: "${MEMORY_API_TOKEN:-}"
+      ALLOW_INSECURE_LOCAL_NO_AUTH: "${ALLOW_INSECURE_LOCAL_NO_AUTH:-false}"
+      MEMORY_MIN_SCORE: "${MEMORY_MIN_SCORE:-0.45}"
+      MEMORY_RETRIEVAL_CANDIDATES: "${MEMORY_RETRIEVAL_CANDIDATES:-12}"
+      MEMORY_SEMANTIC_DUPLICATE_THRESHOLD: "${MEMORY_SEMANTIC_DUPLICATE_THRESHOLD:-0.88}"
+      SYNC_ENABLED: "${SYNC_ENABLED:-true}"
+      SYNC_OUTPUT_DIR: /memory-sync/out
+      SYNC_STATE_PATH: /memory-sync/state.json
+      SYNC_INTERVAL_MS: "${SYNC_INTERVAL_MS:-60000}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:37241:37241"
+    volumes:
+      - ./data/sync:/memory-sync
+      - ./data/risk-audit:/data/risk-audit
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/memory-server", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

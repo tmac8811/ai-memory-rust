@@ -1,0 +1,15 @@
+target/
+data/
+.git/
+docs/
+deploy/
+scripts/
+config/
+.remember/
+.claude/
+**/__pycache__/
+**/*.pyc
+.env
+.env.*
+**/.DS_Store
+Cargo.toml.bak
