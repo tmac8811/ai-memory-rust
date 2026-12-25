@@ -193,7 +193,7 @@ pub fn sensitive_paths_from_command(command: &str) -> Vec<String> {
                 ) {
                     continue;
                 }
-                for tok in &seg.tokens[head_idx + 1..] {
+                for tok in seg.tokens.get(head_idx.saturating_add(1)..).unwrap_or(&[]) {
                     let clean = crate::rules::shell_semantics::clean_token_str(&tok.value);
                     if !clean.is_empty() && !clean.starts_with('-') {
                         candidates.push(clean.to_string());

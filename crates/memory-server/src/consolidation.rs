@@ -11,7 +11,9 @@ use crate::intelligence::{bare_fact_text, lexical_overlap_score, normalize_text}
 use crate::markdown::{chunk_markdown, strip_frontmatter};
 use crate::ollama::OllamaClient;
 use crate::qdrant::{MemoryMatch, QdrantClient, GLOBAL_MEMORY_PROJECT, GLOBAL_MEMORY_SOURCE};
-use crate::sanitize::contains_likely_secret;
+use crate::sanitize::{
+    contains_likely_secret, is_private_key_block_end, is_private_key_block_start,
+};
 use crate::sync::files::{list_markdown_files, sha256_bytes};
 use crate::sync::state::{read_sync_state, write_sync_state};
 
@@ -32,6 +34,14 @@ fn default_core_markdown() -> String {
     format!(
         "---\nsource: {CORE_RELATIVE_PATH}\nproject: {ACTIVE_CORE_PROJECT}\nconfirmed: true\ncreated_at: {now}\n---\n\n# Global Preferences\n\n## Preferences\n"
     )
+}
+
+fn read_core_markdown_or_default(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(default_core_markdown()),
+        Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+    }
 }
 
 fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -294,7 +304,7 @@ pub async fn add_global_memory(
 
     let _guard = global_memory_lock().lock().await;
     let core_path = core_markdown_path(output_dir);
-    let existing = fs::read_to_string(&core_path).unwrap_or_else(|_| default_core_markdown());
+    let existing = read_core_markdown_or_default(&core_path)?;
     let existing_keys = parse_existing_fact_keys(&existing);
     let key = normalize_text(&fact);
 
@@ -366,7 +376,7 @@ pub async fn consolidate_global_memory(
 ) -> Result<ConsolidateResult, String> {
     let _guard = global_memory_lock().lock().await;
     let core_path = core_markdown_path(output_dir);
-    let existing = fs::read_to_string(&core_path).unwrap_or_else(|_| default_core_markdown());
+    let existing = read_core_markdown_or_default(&core_path)?;
     let mut existing_keys = parse_existing_fact_keys(&existing);
 
     let inbox_dir = Path::new(output_dir).join("inbox");
@@ -383,9 +393,38 @@ pub async fn consolidate_global_memory(
             continue;
         };
         let body = strip_frontmatter(&raw);
+        let mut in_pem_key_block = false;
+        let mut in_putty_key_block = false;
         for line in body.lines() {
             let trimmed = line.trim();
+            if in_pem_key_block {
+                if is_private_key_block_end(trimmed) {
+                    in_pem_key_block = false;
+                }
+                continue;
+            }
+            if in_putty_key_block {
+                if trimmed.is_empty()
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with("- ")
+                    || trimmed.starts_with("* ")
+                    || trimmed.starts_with("+ ")
+                {
+                    in_putty_key_block = false;
+                } else {
+                    continue;
+                }
+            }
             if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if is_private_key_block_start(trimmed) {
+                rejected_secrets += 1;
+                if trimmed.to_ascii_lowercase().contains("putty-user-key-file-") {
+                    in_putty_key_block = true;
+                } else if !is_private_key_block_end(trimmed) {
+                    in_pem_key_block = true;
+                }
                 continue;
             }
             let fact = clean_candidate_fact(trimmed);
@@ -720,6 +759,135 @@ mod tests {
         let core_text = fs::read_to_string(core_markdown_path(output_dir.to_str().unwrap())).unwrap();
         assert!(core_text.contains("Prefer rustls over OpenSSL"));
         assert!(!core_text.contains("sk-1234567890"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unreadable_core_markdown_does_not_overwrite_existing_bytes() {
+        let dir = temp_dir("unreadable-core");
+        let output_dir = dir.join("out");
+        let inbox = output_dir.join("inbox");
+        let core_path = core_markdown_path(output_dir.to_str().unwrap());
+        fs::create_dir_all(core_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&inbox).unwrap();
+        let original = b"\xff\xfeexisting memory bytes";
+        fs::write(&core_path, original).unwrap();
+        let inbox_file = inbox.join("note.md");
+        fs::write(&inbox_file, "- Safe memory entry\n").unwrap();
+
+        let state_path = dir.join("state.json");
+        let offline_ollama = OllamaClient::new("http://127.0.0.1:1".into(), "mock".into(), Duration::from_millis(150));
+        let offline_qdrant = QdrantClient::new("http://127.0.0.1:1".into(), "ai_memory".into(), 2, Duration::from_millis(150));
+
+        assert!(add_global_memory(
+            output_dir.to_str().unwrap(),
+            state_path.to_str().unwrap(),
+            "New memory entry",
+            None,
+            0.88,
+            &offline_ollama,
+            &offline_qdrant,
+        )
+        .await
+        .is_err());
+        assert_eq!(fs::read(&core_path).unwrap(), original);
+
+        assert!(consolidate_global_memory(
+            output_dir.to_str().unwrap(),
+            state_path.to_str().unwrap(),
+            false,
+            &offline_ollama,
+            &offline_qdrant,
+        )
+        .await
+        .is_err());
+        assert_eq!(fs::read(&core_path).unwrap(), original);
+        assert!(inbox_file.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn multiline_private_keys_are_rejected_in_add_and_consolidate() {
+        let dir = temp_dir("multiline-keys");
+        let output_dir = dir.join("out");
+        let inbox = output_dir.join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::write(
+            inbox.join("keys.md"),
+            concat!(
+                "- Keep responses concise\n",
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+                "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n",
+                "AAAAAw==\n",
+                "-----END OPENSSH PRIVATE KEY-----\n",
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+                "Version: GnuPG\n",
+                "lQOYBF==\n",
+                "-----END PGP PRIVATE KEY BLOCK-----\n",
+                "PuTTY-User-Key-File-2: ssh-rsa\n",
+                "Encryption: none\n",
+                "Private-Lines: 1\n",
+                "AAAAB3NzaC1yc2E=\n",
+                "- Prefer dark mode\n",
+                "-----BEGIN RSA PRIVATE KEY-----\n",
+                "MIIEowIBAAKCAQEA_TRUNCATED\n",
+            ),
+        )
+        .unwrap();
+        let state_path = dir.join("state.json");
+        let offline_ollama = OllamaClient::new("http://127.0.0.1:1".into(), "mock".into(), Duration::from_millis(150));
+        let offline_qdrant = QdrantClient::new("http://127.0.0.1:1".into(), "ai_memory".into(), 2, Duration::from_millis(150));
+
+        let res = consolidate_global_memory(
+            output_dir.to_str().unwrap(),
+            state_path.to_str().unwrap(),
+            false,
+            &offline_ollama,
+            &offline_qdrant,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.added, 2);
+        assert_eq!(res.rejected_secrets, 4);
+        let core_text = fs::read_to_string(core_markdown_path(output_dir.to_str().unwrap())).unwrap();
+        assert!(core_text.contains("Keep responses concise"));
+        assert!(core_text.contains("Prefer dark mode"));
+        for forbidden in [
+            "BEGIN OPENSSH",
+            "END OPENSSH",
+            "b3BlbnNzaC1rZXktdjE",
+            "AAAAAw==",
+            "BEGIN PGP",
+            "Version: GnuPG",
+            "lQOYBF==",
+            "PuTTY-User-Key-File",
+            "AAAAB3NzaC1yc2E=",
+            "BEGIN RSA",
+            "MIIEowIBAAKCAQEA_TRUNCATED",
+        ] {
+            assert!(!core_text.contains(forbidden), "leaked secret fragment: {forbidden}");
+        }
+
+        for sample in [
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n-----END OPENSSH PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF==\n-----END PGP PRIVATE KEY BLOCK-----",
+            "PuTTY-User-Key-File-2: ssh-rsa\nAAAAB3==",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
+        ] {
+            assert!(add_global_memory(
+                output_dir.to_str().unwrap(),
+                state_path.to_str().unwrap(),
+                sample,
+                None,
+                0.88,
+                &offline_ollama,
+                &offline_qdrant,
+            )
+            .await
+            .is_err());
+        }
 
         let _ = fs::remove_dir_all(dir);
     }

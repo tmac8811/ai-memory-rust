@@ -1626,9 +1626,17 @@ fn check_pipeline_slice(
             let (head, head_index) = crate::rules::shell_semantics::command_head(pipeline[prev].words);
             if head == "find" {
                 let find_raw = if pipeline[prev].raw_words.len() == pipeline[prev].words.len() && !pipeline[prev].raw_words.is_empty() {
-                    pipeline[prev].raw_words[head_index + 1..].join(" ")
+                    pipeline[prev]
+                        .raw_words
+                        .get(head_index.saturating_add(1)..)
+                        .unwrap_or(&[])
+                        .join(" ")
                 } else {
-                    pipeline[prev].words[head_index + 1..].join(" ")
+                    pipeline[prev]
+                        .words
+                        .get(head_index.saturating_add(1)..)
+                        .unwrap_or(&[])
+                        .join(" ")
                 };
                 let words = shell_words_with_provenance(&find_raw);
                 let mut roots = Vec::new();

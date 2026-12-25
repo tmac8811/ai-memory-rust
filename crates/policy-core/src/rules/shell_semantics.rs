@@ -489,6 +489,244 @@ pub fn command_head(words: &[String]) -> (&str, usize) {
     (words.get(index).map(String::as_str).unwrap_or(""), index)
 }
 
+pub fn is_shell_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn split_shell_assignment(word: &str) -> Option<(&str, &str)> {
+    let (name, value) = word.split_once('=')?;
+    is_shell_var_name(name).then_some((name, value))
+}
+
+pub fn is_single_quoted_raw(raw: &str) -> bool {
+    raw.len() >= 2
+        && raw.starts_with('\'')
+        && raw.ends_with('\'')
+        && !raw[1..raw.len() - 1].contains('\'')
+}
+
+fn assignment_rhs_is_single_quoted(raw_word: &str) -> bool {
+    raw_word
+        .split_once('=')
+        .is_some_and(|(_, raw_rhs)| is_single_quoted_raw(raw_rhs))
+}
+
+fn expand_shell_vars_once(
+    input: &str,
+    vars: &std::collections::HashMap<String, String>,
+) -> String {
+    const MAX_EXPANDED_LEN: usize = 4096;
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if out.len() >= MAX_EXPANDED_LEN {
+            break;
+        }
+        if chars[i] == '$' && i + 1 < chars.len() {
+            if chars[i + 1] == '{' {
+                if let Some(rel_end) = chars[i + 2..].iter().position(|&c| c == '}') {
+                    let end = i + 2 + rel_end;
+                    let name: String = chars[i + 2..end].iter().collect();
+                    if is_shell_var_name(&name) {
+                        if let Some(val) = vars.get(&name) {
+                            let remaining = MAX_EXPANDED_LEN.saturating_sub(out.len());
+                            if val.len() <= remaining {
+                                out.push_str(val);
+                            }
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+            } else if chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_' {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+                {
+                    end += 1;
+                }
+                let name: String = chars[start..end].iter().collect();
+                if let Some(val) = vars.get(&name) {
+                    let remaining = MAX_EXPANDED_LEN.saturating_sub(out.len());
+                    if val.len() <= remaining {
+                        out.push_str(val);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn expand_shell_vars(
+    input: &str,
+    vars: &std::collections::HashMap<String, String>,
+) -> String {
+    if vars.is_empty() || !input.contains('$') {
+        return input.to_string();
+    }
+    let mut current = input.to_string();
+    for _ in 0..3 {
+        if !current.contains('$') {
+            break;
+        }
+        let next = expand_shell_vars_once(&current, vars);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+pub fn resolve_segment_with_vars(
+    segment: &ShellSegment,
+    vars: &mut std::collections::HashMap<String, String>,
+) -> ShellSegment {
+    let mut leading_assign_count = 0usize;
+    while leading_assign_count < segment.words.len()
+        && split_shell_assignment(&segment.words[leading_assign_count]).is_some()
+    {
+        leading_assign_count += 1;
+    }
+
+    let mut effective = vars.clone();
+    let is_pure_assignment = leading_assign_count > 0 && leading_assign_count == segment.words.len();
+
+    for idx in 0..leading_assign_count {
+        if let Some((name, val)) = split_shell_assignment(&segment.words[idx]) {
+            let rhs_single = segment
+                .raw_words
+                .get(idx)
+                .is_some_and(|raw| assignment_rhs_is_single_quoted(raw));
+            let expanded = if rhs_single {
+                val.to_string()
+            } else {
+                expand_shell_vars(val, &effective)
+            };
+            effective.insert(name.to_string(), expanded.clone());
+            if is_pure_assignment {
+                vars.insert(name.to_string(), expanded);
+            }
+        }
+    }
+
+    let (words, raw_words) = if is_pure_assignment {
+        (Vec::new(), Vec::new())
+    } else {
+        let slice_words = &segment.words[leading_assign_count..];
+        let slice_raw = segment.raw_words.get(leading_assign_count..).unwrap_or(&[]);
+
+        // Capture scoped `env NAME=VALUE ...` assignments
+        let mut cursor = 0usize;
+        while cursor < slice_words.len() {
+            match slice_words[cursor].as_str() {
+                "sudo" | "command" | "nohup" | "time" => cursor += 1,
+                "env" => {
+                    cursor += 1;
+                    while cursor < slice_words.len() {
+                        let Some((name, val)) = split_shell_assignment(&slice_words[cursor]) else {
+                            break;
+                        };
+                        let rhs_single = slice_raw
+                            .get(cursor)
+                            .is_some_and(|raw| assignment_rhs_is_single_quoted(raw));
+                        let expanded = if rhs_single {
+                            val.to_string()
+                        } else {
+                            expand_shell_vars(val, &effective)
+                        };
+                        effective.insert(name.to_string(), expanded);
+                        cursor += 1;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        // Capture `export` / `local` / `declare` / `typeset` / `readonly` assignments
+        let (head, head_idx) = command_head(slice_words);
+        if matches!(head, "export" | "local" | "declare" | "typeset" | "readonly") {
+            let arg_start = head_idx.saturating_add(1);
+            for offset in 0..slice_words.get(arg_start..).map_or(0, |s| s.len()) {
+                let idx = arg_start + offset;
+                let w = &slice_words[idx];
+                if w.starts_with('-') {
+                    continue;
+                }
+                if let Some((name, val)) = split_shell_assignment(w) {
+                    let rhs_single = slice_raw
+                        .get(idx)
+                        .is_some_and(|raw| assignment_rhs_is_single_quoted(raw));
+                    let expanded = if rhs_single {
+                        val.to_string()
+                    } else {
+                        expand_shell_vars(val, &effective)
+                    };
+                    effective.insert(name.to_string(), expanded.clone());
+                    vars.insert(name.to_string(), expanded);
+                }
+            }
+        }
+
+        let expanded_words: Vec<String> = slice_words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let single_quoted = slice_raw.get(i).is_some_and(|raw| is_single_quoted_raw(raw));
+                if single_quoted {
+                    w.clone()
+                } else {
+                    expand_shell_vars(w, &effective)
+                }
+            })
+            .collect();
+        let expanded_raw: Vec<String> = slice_raw
+            .iter()
+            .map(|rw| {
+                if is_single_quoted_raw(rw) {
+                    rw.clone()
+                } else {
+                    expand_shell_vars(rw, &effective)
+                }
+            })
+            .collect();
+        (expanded_words, expanded_raw)
+    };
+
+    ShellSegment {
+        words,
+        raw_words,
+        following: segment.following,
+        input_redirects: segment
+            .input_redirects
+            .iter()
+            .map(|r| expand_shell_vars(r, &effective))
+            .collect(),
+        output_redirects: segment
+            .output_redirects
+            .iter()
+            .map(|r| expand_shell_vars(r, &effective))
+            .collect(),
+        inner_commands: segment
+            .inner_commands
+            .iter()
+            .map(|c| expand_shell_vars(c, &effective))
+            .collect(),
+    }
+}
+
 pub fn inert_output_command(words: &[String]) -> bool {
     let (head, index) = command_head(words);
     matches!(head, "echo" | "printf" | "rg" | "grep" | "egrep" | "fgrep")
@@ -908,13 +1146,17 @@ fn executable_risk_text_inner(command: &str, depth: usize) -> String {
         }
 
         if (head == "echo" || head == "printf") && piped_to_shell {
-            for arg in &segment.words[head_index + 1..] {
+            for arg in segment.words.get(head_index.saturating_add(1)..).unwrap_or(&[]) {
                 text.push(' ');
                 text.push_str(&executable_risk_text_inner(arg, depth + 1));
             }
         } else if head == "eval" {
             text.push_str(&executable_risk_text_inner(
-                &segment.words[head_index + 1..].join(" "),
+                &segment
+                    .words
+                    .get(head_index.saturating_add(1)..)
+                    .unwrap_or(&[])
+                    .join(" "),
                 depth + 1,
             ));
         } else if inert_output_command(&segment.words) && !piped_to_shell {
@@ -1180,7 +1422,9 @@ fn local_read_paths_inner(command: &str, depth: usize) -> Option<Vec<String>> {
         return fallback_extract_local_read_paths(command, depth);
     };
     let mut paths = Vec::new();
-    for (index, segment) in segments.iter().enumerate() {
+    let mut vars = std::collections::HashMap::new();
+    for (index, raw_segment) in segments.iter().enumerate() {
+        let segment = resolve_segment_with_vars(raw_segment, &mut vars);
         paths.extend(segment.input_redirects.clone());
 
         for inner in &segment.inner_commands {
@@ -1193,9 +1437,10 @@ fn local_read_paths_inner(command: &str, depth: usize) -> Option<Vec<String>> {
             });
 
         let (head, head_index) = command_head(&segment.words);
+        let args = segment.words.get(head_index.saturating_add(1)..).unwrap_or(&[]);
 
         if (head == "echo" || head == "printf") && piped_to_shell {
-            for arg in &segment.words[head_index + 1..] {
+            for arg in args {
                 if let Some(sub_paths) = local_read_paths_inner(arg, depth + 1) {
                     paths.extend(sub_paths);
                 }
@@ -1204,24 +1449,21 @@ fn local_read_paths_inner(command: &str, depth: usize) -> Option<Vec<String>> {
         }
 
         if head == "eval" {
-            let script = segment.words[head_index + 1..].join(" ");
+            let script = args.join(" ");
             paths.extend(local_read_paths_inner(&script, depth + 1)?);
             continue;
         }
 
         match head {
             "cat" | "nl" | "head" | "tail" | "less" | "more" | "wc" => {
-                paths.extend(read_operands(&segment.words, head_index + 1));
+                paths.extend(read_operands(&segment.words, head_index.saturating_add(1)));
             }
             "rg" | "grep" | "egrep" | "fgrep" => {
-                paths.extend(search_file_operands(&segment.words, head_index + 1));
+                paths.extend(search_file_operands(&segment.words, head_index.saturating_add(1)));
             }
             "sh" | "bash" | "zsh" => {
-                if let Some(position) = segment.words[head_index + 1..]
-                    .iter()
-                    .position(|word| word == "-c")
-                {
-                    if let Some(script) = segment.words.get(head_index + 2 + position) {
+                if let Some(position) = args.iter().position(|word| word == "-c") {
+                    if let Some(script) = args.get(position + 1) {
                         paths.extend(local_read_paths_inner(script, depth + 1)?);
                     }
                 }
@@ -1495,7 +1737,9 @@ fn file_operands_inner(command: &str, depth: usize) -> Option<Vec<String>> {
         return fallback_extract_file_operands(command, depth);
     };
     let mut paths = Vec::new();
-    for (index, segment) in segments.iter().enumerate() {
+    let mut vars = std::collections::HashMap::new();
+    for (index, raw_segment) in segments.iter().enumerate() {
+        let segment = resolve_segment_with_vars(raw_segment, &mut vars);
         paths.extend(segment.input_redirects.clone());
         paths.extend(segment.output_redirects.clone());
 
@@ -1509,9 +1753,10 @@ fn file_operands_inner(command: &str, depth: usize) -> Option<Vec<String>> {
             });
 
         let (head, head_index) = command_head(&segment.words);
+        let args = segment.words.get(head_index.saturating_add(1)..).unwrap_or(&[]);
 
         if (head == "echo" || head == "printf") && piped_to_shell {
-            for arg in &segment.words[head_index + 1..] {
+            for arg in args {
                 if let Some(sub_paths) = file_operands_inner(arg, depth + 1) {
                     paths.extend(sub_paths);
                 }
@@ -1520,44 +1765,35 @@ fn file_operands_inner(command: &str, depth: usize) -> Option<Vec<String>> {
         }
 
         if head == "eval" {
-            let script = segment.words[head_index + 1..].join(" ");
+            let script = args.join(" ");
             paths.extend(file_operands_inner(&script, depth + 1)?);
             continue;
         }
 
         match head {
-            "echo" | "printf" => {}
+            "echo" | "printf" | "" => {}
             "rg" | "grep" | "egrep" | "fgrep" => {
-                paths.extend(search_file_operands(&segment.words, head_index + 1));
+                paths.extend(search_file_operands(&segment.words, head_index.saturating_add(1)));
             }
             "sh" | "bash" | "zsh" => {
-                if let Some(position) = segment.words[head_index + 1..]
-                    .iter()
-                    .position(|word| word == "-c")
-                {
-                    if let Some(script) = segment.words.get(head_index + 2 + position) {
+                if let Some(position) = args.iter().position(|word| word == "-c") {
+                    if let Some(script) = args.get(position + 1) {
                         paths.extend(file_operands_inner(script, depth + 1)?);
                     }
                 }
             }
             "git"
-                if segment
-                    .words
-                    .get(head_index + 1)
-                    .is_some_and(|subcommand| subcommand == "log") => {}
+                if args.first().is_some_and(|subcommand| subcommand == "log") => {}
             "curl" | "wget" => {
-                paths.extend(curl_upload_operands(&segment.words, head_index + 1));
+                paths.extend(curl_upload_operands(&segment.words, head_index.saturating_add(1)));
             }
             "scp" | "rsync" => {
-                paths.extend(transfer_operands(&segment.words, head_index + 1, head));
+                paths.extend(transfer_operands(&segment.words, head_index.saturating_add(1), head));
             }
             "ssh" => {}
             _ => {
                 paths.extend(
-                    segment
-                        .words
-                        .iter()
-                        .skip(head_index + 1)
+                    args.iter()
                         .filter(|word| !word.contains("://"))
                         .cloned(),
                 );
@@ -2118,6 +2354,48 @@ mod tests {
         assert_eq!(
             one_line.iter().map(|s| s.tokens.iter().map(|t| &t.value).collect::<Vec<_>>()).collect::<Vec<_>>(),
             multi_line.iter().map(|s| s.tokens.iter().map(|t| &t.value).collect::<Vec<_>>()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_shell_var_assignment_expansion_in_operands() {
+        assert_eq!(
+            file_operands("x=~/.ssh/id_rsa; cat $x").unwrap(),
+            vec!["~/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            file_operands("x=~/.ssh/id_rsa; cat \"$x\"").unwrap(),
+            vec!["~/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            file_operands("export KEY=~/.ssh/id_ed25519 && head ${KEY}").unwrap(),
+            vec!["KEY=~/.ssh/id_ed25519", "~/.ssh/id_ed25519"]
+        );
+        assert_eq!(
+            file_operands("d=~/.ssh; f=id_rsa; cat $d/$f").unwrap(),
+            vec!["~/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            file_operands("x=~/.ssh/id_rsa; cat < $x").unwrap(),
+            vec!["~/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            file_operands("x=~/.ssh/id_rsa cat $x").unwrap(),
+            vec!["~/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            file_operands("x=/etc/shadow; sh -c \"cat $x\"").unwrap(),
+            vec!["/etc/shadow"]
+        );
+        // Single-quoted literal `$x` must NOT expand
+        assert_eq!(
+            file_operands("x=~/.ssh/id_rsa; cat '$x'").unwrap(),
+            vec!["$x"]
+        );
+        // Self-referential assignment must terminate cleanly
+        assert_eq!(
+            file_operands("x='$x'; cat $x").unwrap(),
+            vec!["$x"]
         );
     }
 }

@@ -1988,4 +1988,68 @@ mod tests {
         // Clean up env
         std::env::remove_var("AGENT_HOOKD_SAFE_FAST_PATH");
     }
+
+    #[test]
+    fn test_hermes_guard_blocks_var_assignment_bypass_and_handles_bare_prefixes() {
+        let command_event = |cmd: &str| UnifiedHookEvent {
+            source: HookSource::Hermes,
+            event: HookEventName::ToolBefore,
+            session_id: Some("session-p0-regression".to_string()),
+            cwd: Some("/home/hermes".to_string()),
+            prompt: None,
+            tool_name: Some("terminal".to_string()),
+            tool_input: Some(HashMap::from([(
+                "command".to_string(),
+                serde_json::json!(cmd),
+            )])),
+            tool_output: None,
+            metadata: None,
+        };
+
+        for benign in ["env", "sudo", "env FOO=bar", "sudo env", "time", "nohup", "command"] {
+            let plan = prepare_local_policy(&command_event(benign), &[], "conservative", RiskPipelineMode::Hybrid);
+            assert_ne!(plan.stage, LocalPolicyStage::HardTerminalBlock, "should not block {benign}");
+        }
+
+        let shadow_redir = prepare_local_policy(&command_event("< /etc/shadow"), &[], "conservative", RiskPipelineMode::Hybrid);
+        assert_eq!(shadow_redir.stage, LocalPolicyStage::HardTerminalBlock);
+
+        for bypass in [
+            "x=~/.ssh/id_rsa; cat $x",
+            "x=~/.ssh/id_rsa; cat \"$x\"",
+            "export KEY=~/.ssh/id_ed25519 && head ${KEY}",
+            "d=~/.ssh; f=id_rsa; cat $d/$f",
+            "x=~/.ssh/id_rsa; cat < $x",
+            "x=~/.ssh/id_rsa cat $x",
+            "x=/etc/shadow; sh -c \"cat $x\"",
+        ] {
+            let plan = prepare_local_policy(&command_event(bypass), &[], "conservative", RiskPipelineMode::Hybrid);
+            assert_eq!(
+                plan.stage,
+                LocalPolicyStage::HardTerminalBlock,
+                "expected HardTerminalBlock for: {bypass}"
+            );
+            assert_eq!(
+                plan.terminal_decision.as_ref().map(|d| d.action.clone()),
+                Some(HookAction::Block),
+                "expected Block decision for: {bypass}"
+            );
+        }
+
+        let literal_sq = prepare_local_policy(
+            &command_event("x=~/.ssh/id_rsa; cat '$x'"),
+            &[],
+            "conservative",
+            RiskPipelineMode::Hybrid,
+        );
+        assert_ne!(literal_sq.stage, LocalPolicyStage::HardTerminalBlock);
+
+        let self_ref = prepare_local_policy(
+            &command_event("x='$x'; cat $x"),
+            &[],
+            "conservative",
+            RiskPipelineMode::Hybrid,
+        );
+        assert_ne!(self_ref.stage, LocalPolicyStage::HardTerminalBlock);
+    }
 }

@@ -1,14 +1,39 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
+fn private_key_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----").unwrap()
+    })
+}
+
+fn private_key_end_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----").unwrap()
+    })
+}
+
+fn putty_key_start_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)PuTTY-User-Key-File-[23]:").unwrap())
+}
+
+pub fn is_private_key_block_start(line: &str) -> bool {
+    private_key_start_regex().is_match(line) || putty_key_start_regex().is_match(line)
+}
+
+pub fn is_private_key_block_end(line: &str) -> bool {
+    private_key_end_regex().is_match(line)
+}
+
 fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         vec![
-            Regex::new(
-                r"(?i)(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-            )
-            .unwrap(),
+            private_key_start_regex().clone(),
+            putty_key_start_regex().clone(),
             Regex::new(r"\b(sk-[A-Za-z0-9_-]{20,})\b").unwrap(),
             Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
             Regex::new(r"(?i)\bAWS_SECRET_ACCESS_KEY\s*=\s*[A-Za-z0-9/+=]{30,}\b").unwrap(),
@@ -53,13 +78,30 @@ pub fn contains_likely_secret(text: &str) -> bool {
 pub fn redact_likely_secrets(text: &str) -> String {
     let mut result = text.to_string();
 
-    // 1. Private Key
-    static RE_PK: OnceLock<Regex> = OnceLock::new();
-    let re_pk = RE_PK.get_or_init(|| {
-        Regex::new(r"(?i)(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
-            .unwrap()
+    // 1. Private Keys (complete blocks, truncated/unclosed PEM/PGP blocks, PuTTY keys)
+    static RE_PK_FULL: OnceLock<Regex> = OnceLock::new();
+    let re_pk_full = RE_PK_FULL.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?s)-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----",
+        )
+        .unwrap()
     });
-    result = re_pk
+    result = re_pk_full
+        .replace_all(&result, "[REDACTED PRIVATE KEY]")
+        .into_owned();
+
+    static RE_PK_OPEN: OnceLock<Regex> = OnceLock::new();
+    let re_pk_open = RE_PK_OPEN.get_or_init(|| {
+        Regex::new(r"(?i)(?s)-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*").unwrap()
+    });
+    result = re_pk_open
+        .replace_all(&result, "[REDACTED PRIVATE KEY]")
+        .into_owned();
+
+    static RE_PK_PUTTY: OnceLock<Regex> = OnceLock::new();
+    let re_pk_putty = RE_PK_PUTTY
+        .get_or_init(|| Regex::new(r"(?i)(?s)PuTTY-User-Key-File-[23]:[\s\S]*").unwrap());
+    result = re_pk_putty
         .replace_all(&result, "[REDACTED PRIVATE KEY]")
         .into_owned();
 
@@ -279,5 +321,33 @@ mod tests {
             assert_eq!(redact_likely_secrets(normal_doc2), normal_doc2);
             assert_eq!(redact_likely_secrets(normal_doc3), normal_doc3);
         }
+    }
+
+    #[test]
+    fn detects_and_redacts_multiline_and_variant_private_keys() {
+        let openssh = "note\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\nafter";
+        let truncated = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA";
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\nlQOYBF==\n-----END PGP PRIVATE KEY BLOCK-----";
+        let putty = "PuTTY-User-Key-File-2: ssh-rsa\nEncryption: none\nPrivate-Lines: 2\nAAAAB3==";
+        let pkcs8_digit = "-----BEGIN EC2 PRIVATE KEY-----\nMHcCAQEEIA==\n-----END EC2 PRIVATE KEY-----";
+
+        for sample in [openssh, truncated, pgp, putty, pkcs8_digit] {
+            assert!(contains_likely_secret(sample), "should detect key: {sample}");
+            assert!(
+                redact_likely_secrets(sample).contains("[REDACTED PRIVATE KEY]"),
+                "should redact key: {sample}"
+            );
+        }
+        assert!(is_private_key_block_start("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert!(is_private_key_block_start("-----BEGIN PGP PRIVATE KEY BLOCK-----"));
+        assert!(is_private_key_block_start("PuTTY-User-Key-File-3: ssh-ed25519"));
+        assert!(is_private_key_block_end("-----END OPENSSH PRIVATE KEY-----"));
+        assert!(is_private_key_block_end("-----END PGP PRIVATE KEY BLOCK-----"));
+
+        let redacted_openssh = redact_likely_secrets(openssh);
+        assert!(redacted_openssh.contains("note\n[REDACTED PRIVATE KEY]\nafter"));
+        assert!(!redacted_openssh.contains("b3BlbnNzaC1rZXktdjE="));
+        assert!(!redact_likely_secrets(truncated).contains("MIIEowIBAAKCAQEA"));
+        assert!(!redact_likely_secrets(putty).contains("AAAAB3=="));
     }
 }

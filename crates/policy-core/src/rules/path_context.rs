@@ -526,7 +526,7 @@ pub fn extract_rsync_nested_ssh_identities(words: &[String]) -> Vec<String> {
 }
 
 fn is_chmod_tightening(words: &[String], head_index: usize) -> bool {
-    for w in &words[head_index + 1..] {
+    for w in words.get(head_index.saturating_add(1)..).unwrap_or(&[]) {
         let clean = w.trim_matches(['\'', '"']);
         if clean.starts_with('-') {
             continue;
@@ -601,7 +601,10 @@ fn extract_sensitive_file_accesses_inner(
 
     let parsed_segments = crate::rules::shell_semantics::parse_shell(command);
     if let Some(segments) = parsed_segments {
-        for segment in segments {
+        let mut vars = std::collections::HashMap::new();
+        for raw_segment in segments {
+            let segment =
+                crate::rules::shell_semantics::resolve_segment_with_vars(&raw_segment, &mut vars);
             // Check inner commands
             for inner in &segment.inner_commands {
                 extract_sensitive_file_accesses_inner(
@@ -615,6 +618,24 @@ fn extract_sensitive_file_accesses_inner(
             }
 
             let (head, head_index) = crate::rules::shell_semantics::command_head(&segment.words);
+            let args = segment.words.get(head_index.saturating_add(1)..).unwrap_or(&[]);
+
+            // 0. Unwrap sh/bash/zsh -c scripts
+            if matches!(head, "sh" | "bash" | "zsh") {
+                if let Some(pos) = args.iter().position(|w| w == "-c") {
+                    if let Some(script) = args.get(pos + 1) {
+                        extract_sensitive_file_accesses_inner(
+                            script,
+                            namespace.clone(),
+                            cwd,
+                            host_context,
+                            accesses,
+                            depth + 1,
+                        );
+                    }
+                }
+                continue;
+            }
 
             // 1. SSH command
             if head == "ssh" {
@@ -745,10 +766,8 @@ fn extract_sensitive_file_accesses_inner(
                     }
                 }
 
-                let has_remote = segment.words[head_index + 1..]
-                    .iter()
-                    .any(|w| is_remote_spec(w));
-                let mut i = head_index + 1;
+                let has_remote = args.iter().any(|w| is_remote_spec(w));
+                let mut i = head_index.saturating_add(1);
                 while i < segment.words.len() {
                     let w = &segment.words[i];
                     if w == "-e" || w == "--rsh" {
@@ -792,7 +811,7 @@ fn extract_sensitive_file_accesses_inner(
 
             // 4. Remote transfer tools: curl, wget, nc, netcat, socat
             if matches!(head, "curl" | "wget" | "nc" | "ncat" | "netcat" | "socat") {
-                for w in &segment.words[head_index + 1..] {
+                for w in args {
                     let clean = w.trim_matches(['\'', '"']);
                     let candidate = if let Some(stripped) = clean.strip_prefix('@') {
                         stripped
@@ -842,7 +861,7 @@ fn extract_sensitive_file_accesses_inner(
                 false
             };
 
-            for w in &segment.words[head_index + 1..] {
+            for w in args {
                 if w.starts_with('-') && !w.contains('/') {
                     continue;
                 }
@@ -913,7 +932,7 @@ fn extract_sensitive_file_accesses_inner(
 
             // Check tee command destinations
             if head == "tee" {
-                for w in &segment.words[head_index + 1..] {
+                for w in args {
                     if w.starts_with('-') {
                         continue;
                     }
@@ -1190,6 +1209,31 @@ mod tests {
             None,
         );
         assert_eq!(accesses.len(), 0);
+    }
+
+    #[test]
+    fn test_bare_prefix_and_empty_word_segments_do_not_panic() {
+        for cmd in [
+            "env",
+            "sudo",
+            "env FOO=bar",
+            "sudo env",
+            "time",
+            "nohup",
+            "command",
+            "< /etc/shadow",
+            "> ~/.ssh/authorized_keys",
+        ] {
+            let accesses = extract_sensitive_file_accesses(cmd, None, None);
+            if cmd == "< /etc/shadow" {
+                assert!(accesses.iter().any(|a| a.path == "/etc/shadow"
+                    && a.use_kind == SensitiveFileUse::ContentDisclosure));
+            }
+            if cmd == "> ~/.ssh/authorized_keys" {
+                assert!(accesses.iter().any(|a| a.path == "~/.ssh/authorized_keys"
+                    && a.use_kind == SensitiveFileUse::WriteModify));
+            }
+        }
     }
 
     #[test]

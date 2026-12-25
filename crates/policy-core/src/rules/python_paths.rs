@@ -204,8 +204,9 @@ pub(crate) fn command_accesses(command: &str) -> Vec<(String, SensitiveFileUse)>
         for segment in segments {
             let (head, index) = super::shell_semantics::command_head(&segment.words);
             if is_python(head) {
-                if let Some(pos) = segment.words[index + 1..].iter().position(|w| w == "-c") {
-                    if let Some(script) = segment.words.get(index + 2 + pos) {
+                let args = segment.words.get(index.saturating_add(1)..).unwrap_or(&[]);
+                if let Some(pos) = args.iter().position(|w| w == "-c") {
+                    if let Some(script) = args.get(pos + 1) {
                         out.extend(file_accesses(script));
                     }
                 }
